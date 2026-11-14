@@ -3,74 +3,60 @@ import Moya
 
 public protocol IRecordService<Model> {
     associatedtype Model: TableProtocol
-    
-    func get() -> [Model]
-    func create(_ model: Model)
-    func update(_ model: Model)
-    func delete(_ id: Int)
-    
+    func get() throws -> [Model]
+    func create(_ model: Model) throws
+    func update(_ model: Model) throws
+    func delete(_ id: Int) throws
     func fetch() async throws -> [Model]
     func sync() async throws -> [Model]
-    func getChanges() -> [DatabaseChange]
-    
+    func getChanges() throws -> [DatabaseChange]
     func setPlugins(_ plugins: [PluginType])
 }
 
 open class RecordService<Model: TableProtocol>: IRecordService {
-    var repository: DatabaseRepository<Model>
+    public let repository: DatabaseRepository<Model>
     public var requestService: any RequestServiceProtocol<Model>
-    var syncService: SyncService<Model>
-    
-    public init(
-        repository: DatabaseRepository<Model>,
-        requestService: any RequestServiceProtocol<Model>
-        // keyMapping: KeyMappingTable
-    ) {
+
+    public init(repository: DatabaseRepository<Model>, requestService: any RequestServiceProtocol<Model>) {
         self.repository = repository
         self.requestService = requestService
-        self.syncService = .init(
-            repository: repository,
-            remoteInsert: { try await requestService.insert($0) },
-            remoteUpdate: { try await requestService.update($0) },
-            remoteDelete: { try await requestService.delete($0) }
-            // keyMapping: keyMapping
-        )
     }
-    
-    public func get() -> [Model] {
-        return repository.get()
+
+    public func get() throws -> [Model] { try repository.get() }
+    public func getRecord(_ id: Int) throws -> Model? { try repository.get(by: id) }
+    public func create(_ model: Model) throws { try repository.create(model) }
+    public func update(_ model: Model) throws { try repository.update(model, isTrack: true) }
+    public func delete(_ id: Int) throws { try repository.delete(id, isTrack: true) }
+    public func fetch() async throws -> [Model] { try await requestService.fetch() }
+    public func getChanges() throws -> [DatabaseChange] { try repository.getChanges() }
+    public func setPlugins(_ plugins: [PluginType]) { requestService.setPlugins(plugins) }
+
+    public func confirmCreatedRecord(_ localID: Int, record: Model) throws {
+        let requests = requestService
+        let sync = SyncService(repository: repository,
+            remoteInsert: { try await requests.insert($0) },
+            remoteUpdate: { try await requests.update($0) },
+            remoteDelete: { try await requests.delete($0) })
+        try sync.confirmCreatedRecord(localID, record: record)
     }
-    
-    public func create(_ model: Model) {
-        var model = model
-        model.id = repository.getLastId() + 1
-        repository.insert(model, isTrack: true)
+
+    open func sync() async throws -> [Model] {
+        let session = try SyncSession(connection: repository.connection())
+        try session.check()
+        // Hold this immutable service reference for the entire operation.
+        let requests = requestService
+        let remote = try await requests.fetch()
+        try session.check()
+        return try await synchronize(remote, session: session)
     }
-    
-    public func update(_ model: Model) {
-        repository.update(model, isTrack: true)
-    }
-    
-    public func delete(_ id: Int) {
-        repository.delete(id, isTrack: true)
-    }
-    
-    public func fetch() async -> [Model] {
-        return (try? await requestService.fetch()) ?? []
-    }
-    
-    public func sync() async throws -> [Model] {
-        let localRecords = repository.get()
-        let remoteRecords = await fetch();
-        let synced = try await syncService.sync(localRecords: localRecords, remoteRecords: remoteRecords)
-        return synced
-    }
-    
-    public func getChanges() -> [DatabaseChange] {
-        return repository.getChanges()
-    }
-    
-    public func setPlugins(_ plugins: [PluginType]) {
-        requestService.setPlugins(plugins)
+
+    public func synchronize(_ remote: [Model], session: SyncSession, incremental: Bool = false,
+                            remoteLookup: ((Int) async throws -> Model?)? = nil) async throws -> [Model] {
+        let requests = requestService
+        let sync = SyncService(repository: repository,
+            remoteInsert: { try await requests.insert($0) },
+            remoteUpdate: { try await requests.update($0) },
+            remoteDelete: { try await requests.delete($0) })
+        return try await sync.sync(remoteRecords: remote, session: session, incremental: incremental, remoteLookup: remoteLookup)
     }
 }

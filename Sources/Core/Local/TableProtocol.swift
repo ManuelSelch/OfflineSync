@@ -14,11 +14,16 @@ public protocol TableSyncProtocol: Encodable {
 
 public protocol TableProtocol: Codable, Equatable, Identifiable {
     var id: Int { get set }
+    static var foreignKeys: [String: String] { get }
     /// Mirror(reflecting: T())
     init()
 }
 
 
+
+public extension TableProtocol {
+    static var foreignKeys: [String: String] { [:] }
+}
 
 public extension Array where Element: TableProtocol {
     func get(_ id: Int?) -> Element? {

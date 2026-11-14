@@ -88,27 +88,65 @@ open class RequestService<Model: TableProtocol, API: TargetType>: RequestService
         let _: Model? = try await request(provider, deleteMethod(id))
     }
     
-    public func request<Response: Decodable, TargetType>(_ provider: MoyaProvider<TargetType>, _ method: TargetType) async throws -> Response? {
-        return try await withCheckedThrowingContinuation { continuation in
-            provider.request(method){ result in
-                switch result {
-                case .success(let response):
-                    if (response.statusCode == 204){ // no content
-                        continuation.resume(returning: nil)
-                    } else if let data = try? JSONDecoder().decode(Response.self, from: response.data) {
-                        continuation.resume(returning: data)
-                    }else {
-                        if let string = String(data: response.data, encoding: .utf8) {
-                            continuation.resume(throwing: ServiceError.unknown(method.path + " -> " + string))
-                        }else{
-                            continuation.resume(throwing: ServiceError.decodeFailed)
-                        }
-                    }
-                case .failure(let error):
-                    continuation.resume(throwing: ServiceError.unknown(method.path + " -> " + error.localizedDescription))
-                }
+    public func request<Response: Decodable, Target: TargetType>(_ provider: MoyaProvider<Target>, _ method: Target) async throws -> Response? {
+        let response = try await requestResponse(provider, method)
+        if response.statusCode == 204 { return nil }
+        return try JSONDecoder().decode(Response.self, from: response.data)
+    }
+
+    public func requestResponse<Target: TargetType>(_ provider: MoyaProvider<Target>, _ method: Target) async throws -> Moya.Response {
+        let operation = CancellableRequest()
+        let response = try await withTaskCancellationHandler(operation: {
+            try await withCheckedThrowingContinuation { continuation in
+                operation.start(continuation, provider: provider, target: method)
             }
+        }, onCancel: { operation.cancel() })
+        try _Concurrency.Task.checkCancellation()
+        guard (200..<300).contains(response.statusCode) else { throw ServiceError.httpStatus(response.statusCode) }
+        return response
+    }
+}
+
+// Cancellation resumes the continuation exactly once, even before provider.request
+// returns its token or when an immediately stubbed request calls back synchronously.
+private final class CancellableRequest: @unchecked Sendable {
+    private let lock = NSLock()
+    private var continuation: CheckedContinuation<Moya.Response, Error>?
+    private var token: Moya.Cancellable?
+    private var cancelled = false
+
+    func start<T: TargetType>(_ continuation: CheckedContinuation<Moya.Response, Error>, provider: MoyaProvider<T>, target: T) {
+        lock.lock()
+        if cancelled {
+            lock.unlock()
+            continuation.resume(throwing: CancellationError())
+            return
         }
+        self.continuation = continuation
+        lock.unlock()
+        let token = provider.request(target) { [self] result in
+            lock.lock()
+            let continuation = self.continuation
+            self.continuation = nil
+            lock.unlock()
+            continuation?.resume(with: result.mapError { $0 as Error })
+        }
+        lock.lock()
+        self.token = token
+        let shouldCancel = cancelled
+        lock.unlock()
+        if shouldCancel { token.cancel() }
+    }
+
+    func cancel() {
+        lock.lock()
+        cancelled = true
+        let continuation = self.continuation
+        self.continuation = nil
+        let token = self.token
+        lock.unlock()
+        token?.cancel()
+        continuation?.resume(throwing: CancellationError())
     }
 }
 

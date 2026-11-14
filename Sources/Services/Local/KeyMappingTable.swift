@@ -1,146 +1,54 @@
+import Foundation
 import SQLite
-import Dependencies
-
 import OfflineSyncCore
 
-public class KeyMappingTable {
-    @Dependency(\.database) var database
-    
-    private let mappingTable: Table
-    private var dbPath: String?
-    
-    private var id = SQLite.Expression<Int>("id")
-    private var tableName = SQLite.Expression<String>("tableName")
-    private var localID = SQLite.Expression<Int>("localID")
-    private var remoteID = SQLite.Expression<Int>("remoteID")
-    
-    private let relationships: [String: [(foreignKey: String, parentTable: String)]]
-    
-    
-    public init(
-        relationships: [String: [(foreignKey: String, parentTable: String)]]
-    ) {
-        self.relationships = relationships
-        self.mappingTable = Table("keyMapping")
-        createTable()
+// Metadata lives in the same SQLite database as the records and acknowledgements.
+// Registering child tables also makes remapping independent of service construction order.
+enum ForeignKeyMapping {
+    static func prepare(on db: Connection) throws {
+        try db.execute("""
+            CREATE TABLE IF NOT EXISTS sync_relationships (
+                child TEXT NOT NULL, field TEXT NOT NULL, parent TEXT NOT NULL,
+                PRIMARY KEY (child, field));
+            CREATE TABLE IF NOT EXISTS sync_id_mapping (
+                parent TEXT NOT NULL, localID INTEGER NOT NULL, remoteID INTEGER NOT NULL,
+                PRIMARY KEY (parent, localID));
+            """)
     }
-    
-    public func updateAllForeignKeys() {
-        createTable()
-        
-        for (childTableName, relations) in relationships {
-            updateForeignKeys(for: childTableName, relations)
-        }
-        clear()
-    }
-    
-    private func updateForeignKeys(for childTableName: String, _ relations: [(foreignKey: String, parentTable: String)])  {
-        let childTable = Table(childTableName)
-        
-    
-        for relation in relations {
-            let foreignKey = Expression<Int?>(relation.foreignKey)
-            
-            guard let rows = try? database.connection?.prepare(childTable)
-            else { return }
 
-            // Fetch all rows that need updating
-            for childRow in rows {
-                if let localFKValue = childRow[foreignKey] {
-                    let fetchRemoteID = mappingTable
-                        .select(remoteID)
-                        .filter(tableName == relation.parentTable && localID == localFKValue)
-                    
-                    // Extract the remote ID
-                    if let remoteIDValue = try? database.connection?.pluck(fetchRemoteID)?.get(remoteID) {
-                        // Update the child's foreign key with the remote ID
-                        let updateQuery = childTable.filter(foreignKey == localFKValue)
-                            .update(foreignKey <- remoteIDValue)
-                        _ = try? database.connection?.run(updateQuery)
-                    }
-                }
+    static func register(_ table: String, fields: [String: String], on db: Connection) throws {
+        for (field, parent) in fields {
+            try db.run("INSERT OR REPLACE INTO sync_relationships (child, field, parent) VALUES (?, ?, ?)", table, field, parent)
+        }
+    }
+
+    static func normalize(_ record: Int, table: String, fields: [String: String], on db: Connection) throws {
+        for (field, parent) in fields {
+            try db.run("""
+                UPDATE \(quote(table)) SET \(quote(field)) = (
+                    SELECT remoteID FROM sync_id_mapping WHERE parent = ? AND localID = \(quote(field))
+                ) WHERE id = ? AND EXISTS (
+                    SELECT 1 FROM sync_id_mapping WHERE parent = ? AND localID = \(quote(field))
+                )
+                """, parent, record, parent)
+        }
+    }
+
+    static func remap(table: String, local: Int, remote: Int, on db: Connection) throws {
+        guard local != remote else { return }
+        try db.run("INSERT INTO sync_id_mapping (parent, localID, remoteID) VALUES (?, ?, ?)", table, local, remote)
+        let relationships = try db.prepare("SELECT child, field FROM sync_relationships WHERE parent = ?", table).map { $0 }
+        let tracker = TrackTable()
+        for row in relationships {
+            guard let child = row[0] as? String, let field = row[1] as? String else { throw ServiceError.invalidChange }
+            let records = try db.prepare("SELECT id FROM \(quote(child)) WHERE \(quote(field)) = ?", local).map { $0 }
+            try db.run("UPDATE \(quote(child)) SET \(quote(field)) = ? WHERE \(quote(field)) = ?", remote, local)
+            for record in records {
+                guard let id = record[0] as? Int64 else { throw ServiceError.invalidChange }
+                try tracker.record(Int(id), child, .update, on: db)
             }
         }
     }
 
-
-    
-    public func get(of tableName: String) -> [KeyMapping] {
-        guard let db = database.connection else { print("no connection db..."); return [] }
-        
-        createTable()
-        
-        do {
-            let records: [KeyMapping] = try db.prepare(mappingTable.filter(self.tableName == tableName)).map { row in
-                return try row.decode()
-            }
-            return records
-            
-        } catch {
-            print("error db...: \(error.localizedDescription)")
-            return []
-        }
-    }
-    
-    public func getLastId() -> Int {
-        return get().max(by: { $0.id < $1.id })?.id ?? 0
-    }
-    
-    public func get() -> [KeyMapping] {
-        guard let db = database.connection else { print("no connection db..."); return [] }
-        
-        createTable()
-        
-        do {
-            let records: [KeyMapping] = try db.prepare(mappingTable).map { row in
-                return try row.decode()
-            }
-            return records
-            
-        } catch {
-            print("error db...: \(error.localizedDescription)")
-            return []
-        }
-    }
-    
-    
-    public func clear() {
-        do {
-            try database.connection?.run(mappingTable.delete())
-        } catch {
-            
-        }
-    }
-    
-    
-    public func insert(_ item: KeyMapping) {
-        createTable()
-        
-        var item = item
-        item.id = getLastId() + 1
-        do {
-            try database.connection?.run(mappingTable.insert(or: .replace, encodable: item))
-        } catch {
-            print("database insert error: \(error.localizedDescription)")
-        }
-    }
-    
- 
-    
-    public func createTable() {
-        // will fail if table exists
-        let createTable = mappingTable.create(ifNotExists: false) { (table) in
-            table.column(id, primaryKey: .default)
-            table.column(tableName)
-            table.column(localID)
-            table.column(remoteID)
-        }
-        
-        do {
-            _ = try database.connection?.run(createTable)
-        } catch {
-            // table already exists
-        }
-        
-    }
+    private static func quote(_ value: String) -> String { "\"" + value.replacingOccurrences(of: "\"", with: "\"\"") + "\"" }
 }

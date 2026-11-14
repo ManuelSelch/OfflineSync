@@ -1,147 +1,69 @@
 import Foundation
 import SQLite
 import Dependencies
-
 import OfflineSyncCore
 
-public class TrackTable {
-    @Dependency(\.database) var database
-    
-    private let table: Table
-    private var dbPath: String?
-    
-    private var id = SQLite.Expression<Int>("id")
-    private var type = SQLite.Expression<Int>("type")
-    private var recordID = SQLite.Expression<Int>("recordID")
-    private var tableName = SQLite.Expression<String>("tableName")
-    private var timestamp = SQLite.Expression<String>("timestamp")
-    
-    public init() {
-        self.table = Table("track")
-        createTable()
+public final class TrackTable {
+    @Dependency(\.database) private var database
+    private let table = Table("track")
+    private let id = Expression<Int>("id")
+    private let type = Expression<Int>("type")
+    private let recordID = Expression<Int>("recordID")
+    private let tableName = Expression<String>("tableName")
+    private let timestamp = Expression<String>("timestamp")
+
+    public init() {}
+
+    func prepare(on db: Connection) throws {
+        try db.run(table.create(ifNotExists: true) { t in
+            t.column(id, primaryKey: .default)
+            t.column(type)
+            t.column(recordID)
+            t.column(tableName)
+            t.column(timestamp)
+        })
+        try db.run(table.createIndex(tableName, recordID, ifNotExists: true))
     }
-    
-    public func getAll(_ records: [any TableProtocol], _ tableName: String) -> [DatabaseChange] {
-        var changes: [DatabaseChange] = []
-        
-        for record in records {
-            if let change = getChange(record.id, tableName) {
-                changes.append(change)
-            }
-        }
-        
-        return changes
-    }
-    
-    public func clear(){
-        do {
-            try database.connection?.run(table.delete())
-        } catch {
-            
+
+    func changes(_ name: String, on db: Connection) throws -> [DatabaseChange] {
+        try db.prepare(table.filter(tableName == name).order(id)).map { row in
+            guard let kind = DatabaseChangeType(rawValue: row[type]) else { throw ServiceError.invalidChange }
+            return DatabaseChange(id: row[id], type: kind, recordID: row[recordID], tableName: row[tableName], timestamp: row[timestamp])
         }
     }
-    public func clear(_ tableName: String) {
-        do {
-            try database.connection?.run(table.filter(self.tableName == tableName).delete())
-        } catch {
-            
-        }
+
+    func change(_ record: Int, _ name: String, on db: Connection) throws -> DatabaseChange? {
+        guard let row = try db.pluck(table.filter(tableName == name && recordID == record)) else { return nil }
+        guard let kind = DatabaseChangeType(rawValue: row[type]) else { throw ServiceError.invalidChange }
+        return DatabaseChange(id: row[id], type: kind, recordID: row[recordID], tableName: row[tableName], timestamp: row[timestamp])
     }
-    
-    public func clear(_ recordID: Int, _ tableName: String) {
-        do {
-            try database.connection?.run(table.filter(self.recordID == recordID && self.tableName == tableName).delete())
-        } catch {
-            
-        }
+
+    func clear(_ record: Int, _ name: String, on db: Connection) throws {
+        try db.run(table.filter(tableName == name && recordID == record).delete())
     }
-    
-    public func insert(_ recordID: Int, _ tableName: String, _ type: DatabaseChangeType){
-        do {
-            if(type == .update){
-                let old = getChange(recordID, tableName)
-                if(old != nil && old?.type != .update){
-                    return
-                }
-            } else if(type == .delete) {
-                let old = getChange(recordID, tableName)
-                if(old?.type == .insert) {
-                    clear(recordID, tableName)
-                    return
-                }
-            }
-            
-            clear(recordID, tableName)
-            try database.connection?.run(table.insert(
-                self.type <- type.rawValue,
-                self.recordID <- recordID,
-                self.tableName <- tableName,
-                self.timestamp <- "\(Date.now)"
-            ))
-        } catch {
-            
-        }
+
+    // Always advances the revision, including an edit to a pending insert.
+    func record(_ record: Int, _ name: String, _ kind: DatabaseChangeType, on db: Connection) throws {
+        let old = try change(record, name, on: db)
+        try clear(record, name, on: db)
+        if kind == .delete && old?.type == .insert { return }
+        let effective = kind == .update && old?.type == .insert ? .insert : kind
+        try db.run(table.insert(type <- effective.rawValue, recordID <- record,
+            tableName <- name, timestamp <- "\(Date().timeIntervalSince1970):\(UUID().uuidString)"))
     }
-    
-    public func getChange(_ recordID: Int, _ tableName: String) -> DatabaseChange? {
-        guard let db = database.connection else { return nil }
-        do {
-            if let row = try db.pluck(table.filter(self.recordID == recordID && self.tableName == tableName)) {
-                return DatabaseChange(
-                    id: row[self.id],
-                    type: DatabaseChangeType(rawValue: row[type])!,
-                    recordID: row[self.recordID],
-                    tableName: row[self.tableName],
-                    timestamp: row[self.timestamp]
-                )
-            }
-            
-            return nil
-            
-        } catch {
-            return nil
-        }
+
+    public func getChanges(_ name: String) throws -> [DatabaseChange] {
+        guard let db = database.connection else { throw ServiceError.databaseUnavailable }
+        var result: [DatabaseChange] = []
+        try db.transaction { try prepare(on: db); result = try changes(name, on: db) }
+        return result
     }
-    
-    public func getChanges(_ tableName: String) -> [DatabaseChange]? {
-        guard let db = database.connection else { return nil }
-        do {
-            var changes: [DatabaseChange] = []
-            
-            for row in try db.prepare(table.filter(self.tableName == tableName)) {
-                changes.append(DatabaseChange(
-                    id: row[self.id],
-                    type: DatabaseChangeType(rawValue: row[type])!,
-                    recordID: row[self.recordID],
-                    tableName: row[self.tableName],
-                    timestamp: row[self.timestamp]
-                ))
-            }
-            
-            return changes
-            
-        } catch {
-            return nil
-        }
-    }
-    
-    
-    public func createTable() {
-        // will fail if table exists
-        let createTable = table.create(ifNotExists: false) { (table) in
-            table.column(id, primaryKey: .default)
-            table.column(type)
-            table.column(recordID)
-            table.column(tableName)
-            table.column(timestamp)
-        }
-        
-        do {
-            _ = try database.connection?.run(createTable)
-        } catch {
-            // table already exists
-        }
-        
+
+    public func getChange(_ record: Int, _ name: String) throws -> DatabaseChange? {
+        guard let db = database.connection else { throw ServiceError.databaseUnavailable }
+        var result: DatabaseChange?
+        try db.transaction { try prepare(on: db); result = try change(record, name, on: db) }
+        return result
     }
 }
 
